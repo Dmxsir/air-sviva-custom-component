@@ -20,14 +20,22 @@ This module replaces ``air_sviva_api.data.generate_token`` with a version that
 does the same handshake the website does. ``SvivaAirClient.generate_token`` and
 ``refresh_token`` call it through the module, so they pick up the replacement.
 It also makes ``SvivaAirClient`` send the JWT as the ``X-Access-Token`` cookie.
+
+Data requests can be rejected before the JWT expires, and the library only
+renews it by age (every 55 minutes). So when a request is rejected, the
+client gets a new JWT and tries that request once more.
+
 Remove it once the library is fixed upstream (GuyKh/py-air-sviva-api#28).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from typing import TYPE_CHECKING
+import time
+from functools import wraps
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
 from air_sviva_api import data as api_data
@@ -37,6 +45,8 @@ from air_sviva_api.models.exceptions import SvivaAirError
 from yarl import URL
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from aiohttp import ClientSession
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,7 +58,17 @@ _ANTIFORGERY_COOKIE = "__RequestVerificationToken"
 _JWT_COOKIE = "X-Access-Token"
 _TIMEOUT = aiohttp.ClientTimeout(total=30)
 
+_AUTH_STATUS_CODES = {401, 403, 406}
+# The client methods the integration uses. get_station_aqi calls
+# get_stations_latest_index, so it's covered too.
+_RETRIED_METHODS = (
+    "get_regions",
+    "get_regions_latest_data",
+    "get_stations_latest_index",
+)
+
 _state = {"applied": False}
+_renew_lock = asyncio.Lock()
 
 
 async def _get_api_token(
@@ -142,6 +162,60 @@ async def _generate_token(
             raise SvivaAirError(-1, "GenerateToken response has no X-Access-Token")
 
 
+def _is_token_rejected(error: SvivaAirError) -> bool:
+    """
+    Tell whether a failed data request may be due to a rejected token.
+
+    The 406 answer is plain text, so the library fails to parse it and reports
+    code -1 with "Invalid JSON response" instead of the HTTP status.
+    """
+    return error.code in _AUTH_STATUS_CODES or error.error.startswith(
+        "Invalid JSON response"
+    )
+
+
+async def _renew_rejected_token(
+    client: SvivaAirClient, rejected_token: str | None, error: SvivaAirError
+) -> None:
+    """Get a new token, unless another request already replaced the rejected one."""
+    async with _renew_lock:
+        if client._auth_token != rejected_token:  # noqa: SLF001
+            return
+        created = client._last_token_refresh  # noqa: SLF001
+        age = "unknown" if created is None else f"{(time.time() - created) / 60:.0f}"
+        _LOGGER.warning(
+            "Data request rejected (token age: %s minutes), getting a new token: %s",
+            age,
+            error,
+        )
+        await client.generate_token()
+
+
+def _retry_with_new_token(
+    method: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+    """Wrap a client method to retry once with a new token if it's rejected."""
+
+    @wraps(method)
+    async def wrapper(self: SvivaAirClient, *args: Any, **kwargs: Any) -> Any:
+        # Renew by age first, so the token read below is the one the request uses.
+        await self._ensure_auth_headers()
+        token = self._auth_token
+        try:
+            return await method(self, *args, **kwargs)
+        except SvivaAirError as error:
+            if not _is_token_rejected(error):
+                raise
+            try:
+                await _renew_rejected_token(self, token, error)
+            except (SvivaAirError, aiohttp.ClientError, TimeoutError) as renew_error:
+                _LOGGER.warning("Could not get a new token: %s", renew_error)
+                raise error from renew_error
+        return await method(self, *args, **kwargs)
+
+    return wrapper
+
+
 def apply() -> None:
     """Patch air-sviva-api 0.0.5 to use the website's current auth flow."""
     if _state["applied"]:
@@ -158,5 +232,9 @@ def apply() -> None:
         return headers
 
     SvivaAirClient._ensure_auth_headers = _ensure_auth_headers  # type: ignore[method-assign] # noqa: SLF001
+    for name in _RETRIED_METHODS:
+        setattr(
+            SvivaAirClient, name, _retry_with_new_token(getattr(SvivaAirClient, name))
+        )
     _state["applied"] = True
     _LOGGER.debug("Patched air-sviva-api token flow and auth headers")
