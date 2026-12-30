@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
+from homeassistant.core import callback
 
 from .const import DOMAIN
 from .entity import AirSvivaEntity
@@ -41,34 +42,51 @@ async def async_setup_entry(
     """Set up Air Sviva sensors from a config entry."""
     entry_data: AirSvivaData = hass.data[DOMAIN][entry.entry_id]
     coordinator = entry_data.coordinator
-    data = coordinator.data
-
-    if data is None or "channels" not in data:
-        return
-
     station_id = entry_data.station_id
+    known_pollutants: set[str] = set()
 
-    entities = [
-        AirSvivaSensor(
-            coordinator=coordinator,
-            entry_id=entry.entry_id,
-            init_data=SensorInitData(
-                station_id=station_id,
-                station_name=entry_data.station_name,
-                pollutant_name=pollutant,
-                channel_data=channel_data,
-            ),
+    @callback
+    def _async_add_new_sensors() -> None:
+        """
+        Add sensors for pollutants that don't have one yet.
+
+        Only pollutants with a value are in the data. If the station isn't
+        reporting during setup, its sensors are added once it does.
+        """
+        channels = (coordinator.data or {}).get("channels") or {}
+        new_channels = {
+            pollutant: channel_data
+            for pollutant, channel_data in channels.items()
+            if pollutant not in known_pollutants
+        }
+        if not new_channels:
+            return
+        known_pollutants.update(new_channels)
+        async_add_entities(
+            AirSvivaSensor(
+                coordinator=coordinator,
+                entry_id=entry.entry_id,
+                init_data=SensorInitData(
+                    station_id=station_id,
+                    station_name=entry_data.station_name,
+                    pollutant_name=pollutant,
+                    channel_data=channel_data,
+                ),
+            )
+            for pollutant, channel_data in new_channels.items()
         )
-        for pollutant, channel_data in data["channels"].items()
-    ]
-    entities.append(
-        AirSvivaAQISensor(
-            coordinator=coordinator,
-            entry_id=entry.entry_id,
-            station_id=station_id,
-        ),
+
+    async_add_entities(
+        [
+            AirSvivaAQISensor(
+                coordinator=coordinator,
+                entry_id=entry.entry_id,
+                station_id=station_id,
+            ),
+        ]
     )
-    async_add_entities(entities)
+    _async_add_new_sensors()
+    entry.async_on_unload(coordinator.async_add_listener(_async_add_new_sensors))
 
 
 class AirSvivaSensor(AirSvivaEntity, SensorEntity):
